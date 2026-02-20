@@ -341,39 +341,25 @@
   }
 
   function isOwnMessage(row) {
-    // Debug logic để kiểm tra alignment
-    let alignment = "unknown";
+    // Check justifyContent alignment on row and its direct children
     let el = row;
     for (let d = 0; d < 5; d++) {
       if (!el) break;
-      const cs = window.getComputedStyle(el);
-      if (cs.justifyContent === "flex-end") {
-        alignment = "flex-end";
-        break;
-      }
+      if (window.getComputedStyle(el).justifyContent === "flex-end") return true;
       for (const c of el.children) {
-        if (window.getComputedStyle(c).justifyContent === "flex-end") {
-          alignment = "flex-end (child)";
-          break;
-        }
+        if (window.getComputedStyle(c).justifyContent === "flex-end") return true;
       }
-      if (alignment !== "unknown") break;
       el = el.firstElementChild;
     }
 
+    // Fallback: compare bubble center against chat area center (not window center)
+    const chatArea = document.querySelector('[role="main"]') || document.body;
+    const chatRect = chatArea.getBoundingClientRect();
+    const chatCenter = chatRect.left + chatRect.width / 2;
     const rect = row.getBoundingClientRect();
     const centerX = rect.left + rect.width / 2;
-    const screenCenter = window.innerWidth / 2;
-    const posInfo = `left: ${Math.round(rect.left)}, width: ${Math.round(rect.width)}, center: ${Math.round(centerX)}, screenCenter: ${Math.round(screenCenter)}`;
 
-    // Logic quyết định: alignment flex-end HOẶC nằm hẳn bên phải màn hình
-    const isRightAligned = (alignment !== "unknown");
-    const isRightPositioned = (rect.width > 0 && rect.width < window.innerWidth * 0.85 && centerX > screenCenter);
-    
-    const result = isRightAligned || isRightPositioned;
-    debugLog(`Scan row: "${extractMessageText(row).substring(0,20)}..." | align: ${alignment} | ${posInfo} | Result: ${result ? 'MÌNH' : 'HỌ'}`);
-    
-    return result;
+    return rect.width > 0 && rect.width < chatRect.width * 0.85 && centerX > chatCenter;
   }
 
   // =============================================================
@@ -517,7 +503,7 @@
       const msg = toDelete[i];
       setStatus(`⏳ ${i + 1}/${toDelete.length}: "${msg.text.substring(0, 30)}..."`);
       setProgress(i, toDelete.length);
-      const success = await deleteSingleMessage(msg.element);
+      const success = await deleteSingleMessage(msg.element, msg.own);
       if (success) { ok++; msg.deleted = true; msg.selected = false; } else { fail++; }
       renderList();
       if (i < toDelete.length - 1) await sleep(CONFIG.DELAY_BETWEEN_MESSAGES);
@@ -528,10 +514,13 @@
     updateDeleteButton();
   }
 
-  async function deleteSingleMessage(msgElement) {
+  async function deleteSingleMessage(msgElement, isOwn = false) {
+    // Keywords for confirm dialog button (strict — only actual button labels)
+    const confirmKeywords = ["Gỡ", "Remove"];
+
     for (let attempt = 1; attempt <= CONFIG.MAX_RETRIES; attempt++) {
       try {
-        debugLog(`\n--- Lần ${attempt} ---`);
+        debugLog(`\n--- Lần ${attempt} (${isOwn ? 'MÌNH' : 'HỌ'}) ---`);
 
         // Đóng dialog cũ nếu còn mở
         const oldDialog = document.querySelector('[role="dialog"]');
@@ -569,12 +558,17 @@
            menuItems = document.querySelectorAll('[role="menuitem"], [role="option"]');
         }
 
-        // BƯỚC 3: Tìm + click "Gỡ" / "Thu hồi"
-        const removeKeywords = ["Thu hồi", "Unsend", "Remove", "Gỡ", "Gỡ tin nhắn", "Remove message", "Xóa tin nhắn", "Xóa"];
-        const thuhoiBtn = await waitForElement(() => findMenuItemByText(removeKeywords));
+        // BƯỚC 3: Tìm + click menu item phù hợp theo loại tin nhắn
+        // Tin nhắn của mình: ưu tiên "Thu hồi" (exact)
+        // Tin nhắn người khác: tìm "Gỡ tin nhắn" / "Gỡ" / "Remove message" / "Remove"
+        const menuKeywords = isOwn
+          ? ["Thu hồi", "Unsend"]
+          : ["Gỡ tin nhắn", "Remove message", "Gỡ", "Remove", "Xóa tin nhắn", "Xóa"];
+
+        const thuhoiBtn = await waitForElement(() => findMenuItemByText(menuKeywords));
 
         if (!thuhoiBtn) {
-          debugLog('❌ Menu "Gỡ" không thấy. Các item hiện có:');
+          debugLog(`❌ Menu item không thấy. Các item hiện có:`);
           document.querySelectorAll('[role="menuitem"], [role="option"]').forEach((item, idx) => {
              debugLog(`  [${idx}]: ${item.textContent?.trim()}`);
           });
@@ -583,14 +577,14 @@
           return false;
         }
 
-        debugLog(`✅ Found "Gỡ" menu item`);
+        debugLog(`✅ Found menu item`);
         directReactClick(thuhoiBtn);
         await sleep(CONFIG.DELAY_AFTER_THUHOI);
 
-        // BƯỚC 4: Dialog → Xử lý radio (nơi chọn "Gỡ ở phía bạn" hoặc "Thu hồi với mọi người")
+        // BƯỚC 4: Dialog → Xử lý radio (chỉ cho tin nhắn của mình)
         const dialog = await waitForElement(() => document.querySelector('[role="dialog"]'));
         if (!dialog) {
-          debugLog("❌ Dialog không mở sau khi click 'Gỡ'");
+          debugLog("❌ Dialog không mở sau khi click menu item");
           // Thử click lại bằng full sequence
           fullEventClick(thuhoiBtn);
           await sleep(CONFIG.DELAY_AFTER_THUHOI);
@@ -603,47 +597,43 @@
 
         debugLog("✅ Dialog opened");
 
-        // Tìm lựa chọn radio (thường cho tin nhắn của mình)
-        const radioKeywords = ["Thu hồi với bạn", "Remove for you", "Gỡ ở phía bạn", "Gỡ tin nhắn ở phía bạn", "Xóa ở phía tôi"];
-        const radioWrapper = await waitForElement(() => {
-          const d = document.querySelector('[role="dialog"]');
-          if (!d) return null;
-          const allDivs = d.querySelectorAll("div");
-          for (const div of allDivs) {
-            const text = (div.textContent || "").trim();
-            if (!radioKeywords.some(kw => text.includes(kw))) continue;
-            
-            const props = getReactProps(div);
-            if (props?.onClick) return div;
-          }
-          return null;
-        }, 1500); 
+        if (isOwn) {
+          // Tìm lựa chọn radio "Thu hồi với bạn" (chỉ cho tin nhắn của mình)
+          const radioKeywords = ["Thu hồi với bạn", "Remove for you", "Gỡ ở phía bạn", "Gỡ tin nhắn ở phía bạn", "Xóa ở phía tôi"];
+          const radioWrapper = await waitForElement(() => {
+            const d = document.querySelector('[role="dialog"]');
+            if (!d) return null;
+            for (const div of d.querySelectorAll("div")) {
+              const text = (div.textContent || "").trim();
+              if (!radioKeywords.some(kw => text.includes(kw))) continue;
+              const props = getReactProps(div);
+              if (props?.onClick) return div;
+            }
+            return null;
+          }, 1500);
 
-        if (radioWrapper) {
-          debugLog("✅ Chọn option radio...");
-          clickRadioWrapper(radioWrapper);
-          await sleep(CONFIG.DELAY_AFTER_RADIO);
+          if (radioWrapper) {
+            debugLog("✅ Chọn option radio...");
+            clickRadioWrapper(radioWrapper);
+            await sleep(CONFIG.DELAY_AFTER_RADIO);
+          } else {
+            debugLog("ℹ️ Không có radio — dialog đơn giản, tiếp tục tìm nút confirm");
+          }
         }
 
         // BƯỚC 5: Click nút "Gỡ" / "Remove" xác nhận trong Dialog
         const confirmBtn = await waitForElement(() => {
           const d = document.querySelector('[role="dialog"]');
           if (!d) return null;
-          const btns = d.querySelectorAll('[role="button"]');
-          for (const btn of btns) {
+          for (const btn of d.querySelectorAll('[role="button"]')) {
             const text = (btn.textContent || "").trim();
             const label = (btn.getAttribute("aria-label") || "").trim();
-            const isMatch = removeKeywords.some(kw => text === kw || label === kw);
-            if (!isMatch) continue;
-
-            const isDisabled = btn.getAttribute("aria-disabled") === "true";
-            if (isDisabled) {
-               debugLog("  Found confirm button but it is DISABLED");
-               continue;
+            if (!confirmKeywords.some(kw => text === kw || label === kw)) continue;
+            if (btn.getAttribute("aria-disabled") === "true") {
+              debugLog("  Found confirm button but it is DISABLED");
+              continue;
             }
-
-            const props = getReactProps(btn);
-            if (props?.onClick) return btn;
+            if (getReactProps(btn)?.onClick) return btn;
           }
           return null;
         });
