@@ -144,17 +144,43 @@
   // EVENT SIMULATION
   // =============================================================
 
+  // Trước khi click, force remove aria-hidden trên tất cả ancestors
+  function ensureVisible(element) {
+    let el = element;
+    while (el && el !== document.body) {
+      if (el.getAttribute("aria-hidden") === "true") {
+        el.removeAttribute("aria-hidden");
+        if (el.style.display === "none") el.style.removeProperty("display");
+      }
+      el = el.parentElement;
+    }
+  }
+
   function hoverAndCatchMoreButton(msgElement) {
     return new Promise((resolve) => {
       const newButtons = [];
+      const moreLabels = ["Xem thêm", "More", "Thêm", "More options"];
       const observer = new MutationObserver((mutations) => {
         mutations.forEach((m) => {
+          if (m.type === "attributes" && m.target.nodeType === 1) {
+            // Khi aria-hidden/style/class thay đổi, kiểm tra lại element và children
+            const els = [m.target, ...m.target.querySelectorAll('[aria-label]')];
+            els.forEach((el) => {
+              const label = el.getAttribute("aria-label");
+              if (!moreLabels.includes(label)) return;
+              const rect = el.getBoundingClientRect();
+              if (rect.width > 0 && rect.height > 0) {
+                newButtons.push({ element: el, rect });
+              }
+            });
+            return;
+          }
           m.addedNodes.forEach((node) => {
             if (node.nodeType !== 1) return;
             const els = [node, ...(node.querySelectorAll?.("*") || [])];
             els.forEach((el) => {
               const label = el.getAttribute?.("aria-label");
-              if (label === "Xem thêm" || label === "More" || label === "Thêm" || label === "More options") {
+              if (moreLabels.includes(label)) {
                 const rect = el.getBoundingClientRect();
                 if (rect.width > 0 && rect.height > 0) {
                   newButtons.push({ element: el, rect });
@@ -165,7 +191,7 @@
         });
       });
 
-      observer.observe(document.body, { childList: true, subtree: true });
+      observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-hidden", "style", "class"] });
 
       msgElement.scrollIntoView({ block: "center", behavior: "instant" });
       setTimeout(() => {
@@ -210,6 +236,32 @@
 
       setTimeout(() => {
         observer.disconnect();
+
+        // Fallback: tìm nút "Xem thêm" đã có sẵn trong DOM (tin nhắn ảnh)
+        // Nút có thể đã tồn tại nhưng bị aria-hidden, sau hover thì hiện ra
+        if (newButtons.length === 0) {
+          const chatScope = document.querySelector('[role="main"]') || document.body;
+          chatScope.querySelectorAll('[aria-label]').forEach(el => {
+            const label = el.getAttribute("aria-label");
+            if (!moreLabels.includes(label)) return;
+            const rect = el.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) {
+              newButtons.push({ element: el, rect });
+            }
+          });
+
+          // Nếu vẫn không thấy visible, tìm nút bị aria-hidden gần tin nhắn
+          if (newButtons.length === 0) {
+            const searchScope = msgElement.closest('[role="row"]') || msgElement;
+            searchScope.querySelectorAll('[aria-label]').forEach(el => {
+              const label = el.getAttribute("aria-label");
+              if (!moreLabels.includes(label)) return;
+              // Chấp nhận cả nút bị ẩn - sẽ thử force show
+              newButtons.push({ element: el, rect: el.getBoundingClientRect() });
+            });
+          }
+        }
+
         if (newButtons.length === 0) { resolve(null); return; }
 
         const msgRect = msgElement.getBoundingClientRect();
@@ -341,7 +393,6 @@
   }
 
   function isOwnMessage(row) {
-    // Debug logic để kiểm tra alignment
     let alignment = "unknown";
     let el = row;
     for (let d = 0; d < 5; d++) {
@@ -363,17 +414,14 @@
 
     const rect = row.getBoundingClientRect();
     const centerX = rect.left + rect.width / 2;
-    const screenCenter = window.innerWidth / 2;
-    const posInfo = `left: ${Math.round(rect.left)}, width: ${Math.round(rect.width)}, center: ${Math.round(centerX)}, screenCenter: ${Math.round(screenCenter)}`;
+    const mainArea = document.querySelector('[role="main"]');
+    const mainRect = mainArea ? mainArea.getBoundingClientRect() : { left: 0, width: window.innerWidth };
+    const chatCenterX = mainRect.left + mainRect.width / 2;
 
-    // Logic quyết định: alignment flex-end HOẶC nằm hẳn bên phải màn hình
     const isRightAligned = (alignment !== "unknown");
-    const isRightPositioned = (rect.width > 0 && rect.width < window.innerWidth * 0.85 && centerX > screenCenter);
-    
-    const result = isRightAligned || isRightPositioned;
-    debugLog(`Scan row: "${extractMessageText(row).substring(0,20)}..." | align: ${alignment} | ${posInfo} | Result: ${result ? 'MÌNH' : 'HỌ'}`);
-    
-    return result;
+    const isRightPositioned = (rect.width > 0 && rect.width < window.innerWidth * 0.85 && centerX > chatCenterX);
+
+    return isRightAligned || isRightPositioned;
   }
 
   // =============================================================
@@ -517,7 +565,7 @@
       const msg = toDelete[i];
       setStatus(`⏳ ${i + 1}/${toDelete.length}: "${msg.text.substring(0, 30)}..."`);
       setProgress(i, toDelete.length);
-      const success = await deleteSingleMessage(msg.element);
+      const success = await deleteSingleMessage(msg.element, msg.own);
       if (success) { ok++; msg.deleted = true; msg.selected = false; } else { fail++; }
       renderList();
       if (i < toDelete.length - 1) await sleep(CONFIG.DELAY_BETWEEN_MESSAGES);
@@ -528,7 +576,7 @@
     updateDeleteButton();
   }
 
-  async function deleteSingleMessage(msgElement) {
+  async function deleteSingleMessage(msgElement, isOwn) {
     for (let attempt = 1; attempt <= CONFIG.MAX_RETRIES; attempt++) {
       try {
         debugLog(`\n--- Lần ${attempt} ---`);
@@ -555,7 +603,8 @@
 
         debugLog(`✅ Found "Xem thêm"`);
 
-        // BƯỚC 2: Click "Xem thêm"
+        // BƯỚC 2: Ensure visible + Click "Xem thêm"
+        ensureVisible(moreBtn);
         directReactClick(moreBtn);
         await sleep(CONFIG.DELAY_AFTER_MORE);
 
@@ -570,7 +619,11 @@
         }
 
         // BƯỚC 3: Tìm + click "Gỡ" / "Thu hồi"
-        const removeKeywords = ["Thu hồi", "Unsend", "Remove", "Gỡ", "Gỡ tin nhắn", "Remove message", "Xóa tin nhắn", "Xóa"];
+        // Ưu tiên keywords theo loại tin nhắn
+        const allRemoveKeywords = ["Thu hồi", "Unsend", "Remove", "Gỡ", "Gỡ tin nhắn", "Remove message", "Xóa tin nhắn", "Xóa"];
+        const removeKeywords = (isOwn === false)
+          ? ["Gỡ", "Gỡ tin nhắn", "Remove", "Remove message", ...allRemoveKeywords.filter(k => !["Gỡ", "Gỡ tin nhắn", "Remove", "Remove message"].includes(k))]
+          : allRemoveKeywords;
         const thuhoiBtn = await waitForElement(() => findMenuItemByText(removeKeywords));
 
         if (!thuhoiBtn) {
@@ -626,6 +679,7 @@
         }
 
         // BƯỚC 5: Click nút "Gỡ" / "Remove" xác nhận trong Dialog
+        const confirmKeywords = ["Gỡ", "Remove"];
         const confirmBtn = await waitForElement(() => {
           const d = document.querySelector('[role="dialog"]');
           if (!d) return null;
@@ -633,7 +687,7 @@
           for (const btn of btns) {
             const text = (btn.textContent || "").trim();
             const label = (btn.getAttribute("aria-label") || "").trim();
-            const isMatch = removeKeywords.some(kw => text === kw || label === kw);
+            const isMatch = confirmKeywords.some(kw => text === kw || label === kw);
             if (!isMatch) continue;
 
             const isDisabled = btn.getAttribute("aria-disabled") === "true";
