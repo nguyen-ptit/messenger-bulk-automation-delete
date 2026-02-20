@@ -169,6 +169,16 @@
 
       msgElement.scrollIntoView({ block: "center", behavior: "instant" });
       setTimeout(() => {
+        // Dispatch leave events first to clear any existing tooltip
+        const leaveOpts = { bubbles: true, cancelable: true, composed: true, view: window, button: 0, buttons: 0, pointerId: 1, pointerType: "mouse" };
+        msgElement.dispatchEvent(new MouseEvent("mouseleave", { ...leaveOpts, bubbles: false }));
+        msgElement.dispatchEvent(new MouseEvent("mouseout", leaveOpts));
+        msgElement.dispatchEvent(new PointerEvent("pointerleave", { ...leaveOpts, bubbles: false }));
+        msgElement.dispatchEvent(new PointerEvent("pointerout", leaveOpts));
+        document.body.dispatchEvent(new MouseEvent("mousemove", leaveOpts));
+      }, 0);
+
+      setTimeout(() => {
         const rect = msgElement.getBoundingClientRect();
         const x = rect.left + rect.width / 2;
         const y = rect.top + rect.height / 2;
@@ -222,6 +232,25 @@
         resolve(newButtons[0].element);
       }, CONFIG.DELAY_HOVER);
     });
+  }
+
+  function ensureClickable(element) {
+    if (!element) return;
+    const rect = element.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    const topEl = document.elementFromPoint(x, y);
+    if (topEl && topEl !== element && !element.contains(topEl) && !topEl.contains(element)) {
+      debugLog(`  ⚠️ Nút bị che bởi <${topEl.tagName}> "${(topEl.textContent || '').substring(0, 20)}" → ẩn pointer-events`);
+      topEl.style.setProperty('pointer-events', 'none', 'important');
+      let parent = topEl.parentElement;
+      for (let i = 0; i < 5 && parent; i++) {
+        if (parent === element || element.contains(parent)) break;
+        parent.style.setProperty('pointer-events', 'none', 'important');
+        parent = parent.parentElement;
+      }
+    }
   }
 
   // =============================================================
@@ -545,6 +574,7 @@
         debugLog(`✅ Found "Xem thêm"`);
 
         // BƯỚC 2: Click "Xem thêm"
+        ensureClickable(moreBtn);
         directReactClick(moreBtn);
         await sleep(CONFIG.DELAY_AFTER_MORE);
 
